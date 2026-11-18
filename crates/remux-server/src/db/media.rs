@@ -5918,6 +5918,14 @@ impl Media {
                         threshold,
                         needs_parent_fallback,
                     );
+                    if !needs_parent_fallback
+                        && filter
+                            .kind
+                            .as_ref()
+                            .is_some_and(|k| k.contains(&MediaKind::Season))
+                    {
+                        push_undated_season_filter(qb, "media", threshold);
+                    }
                     qb.push("))");
                 }
             }
@@ -9937,6 +9945,29 @@ pub fn push_release_date_filter(
             " AND NOT ({a}kind = 'movie' AND +{a}released_at > date('now', '-1 year'))))"
         ));
     }
+}
+
+/// Lets a season without a date of its own through [`push_release_date_filter`]
+/// once one of its episodes is released: TMDB's season list often has none
+/// (e.g. most of One Piece's), and Jellyfin shows every season that isn't
+/// missing. Pushed right after it, only for queries that may list seasons, so
+/// other kinds' listings keep their covering index. The unary `+` keeps the
+/// date indexes out of the plan, as in [`push_release_date_filter`].
+pub fn push_undated_season_filter(
+    qb: &mut sqlx::QueryBuilder<sqlx::Sqlite>,
+    alias: &str,
+    threshold: NaiveDateTime,
+) {
+    let a = format!("{alias}.");
+    qb.push(format!(
+        " OR ({a}kind = 'season' AND +{a}digital_released_at IS NULL \
+          AND +{a}released_at IS NULL \
+          AND EXISTS (SELECT 1 FROM media e WHERE e.parent_id = {a}id \
+            AND e.kind = 'episode' \
+            AND COALESCE(e.digital_released_at, e.released_at) <= "
+    ))
+    .push_bind(threshold)
+    .push("))");
 }
 
 /// Opens the id-only page query of a default-sort `get_by_filter`; the WHERE
