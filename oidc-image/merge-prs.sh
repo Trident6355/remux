@@ -1,0 +1,96 @@
+#!/usr/bin/env bash
+# Legt die PRs aus prs.txt auf ein Remux-Release. Aufruf im Klon von lostb1t/remux (Remote origin), ausgecheckt auf <ref>:
+#   merge-prs.sh <ref> <prs.txt> [--dry-run]
+# <ref> ist das Release-Tag (z. B. v0.42.0) oder zum Probieren ein beliebiger Stand (origin/main).
+# --dry-run zeigt nur, welche PRs eingebaut würden, und merged nichts.
+#
+# „Steckt schon in <ref>“ gilt, wenn
+#   1. der PR-Kopf Vorfahr von <ref> ist (normaler Merge), oder
+#   2. GitHub den PR als gemergt meldet und sein Merge-Commit Vorfahr von <ref> ist (auch Squash/Rebase: dort ist der
+#      Merge-Commit der neue Commit auf main), oder
+#   3. nur wenn die GitHub-API nicht antwortet (Limit ohne Anmeldung: 60/h) oder der PR ohne Merge geschlossen wurde:
+#      sein Inhalt schon in <ref> steht (git cherry je Commit oder patch-id des ganzen PR-Diffs, z. B. von Hand
+#      übernommen).
+# Gemergt, aber noch in keinem Release: wird weiter eingebaut.
+# Ohne Merge geschlossen und Inhalt nicht im Release: Abbruch (prs.txt prüfen, Ersatz-PR?).
+# GH_TOKEN wird genutzt, wenn gesetzt; ohne geht es auch.
+set -euo pipefail
+
+ref=$1; list=$2; dry=${3:-}
+UPSTREAM=${UPSTREAM:-lostb1t/remux}
+FORK=${GITHUB_REPOSITORY:-Trident6355/remux}
+
+pr_info() {  # gibt "state merged_at merge_commit_sha" aus oder nichts, wenn die API nicht antwortet
+  local auth=()
+  [ -n "${GH_TOKEN:-}" ] && auth=(-H "Authorization: Bearer $GH_TOKEN")
+  curl -fsS --retry 2 ${auth[@]+"${auth[@]}"} -H "Accept: application/vnd.github+json" \
+    "https://api.github.com/repos/$UPSTREAM/pulls/$1" 2>/dev/null |
+    python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["state"], d.get("merged_at") or "-", d.get("merge_commit_sha") or "-")' \
+    2>/dev/null || true
+}
+
+content_in() {  # Inhalt von pr-$1 schon in $ref?
+  local b="pr-$1" mb pid
+  mb=$(git merge-base "$b" "$ref") || return 1
+  if ! git cherry "$ref" "$b" "$mb" | grep -q '^+'; then
+    why="alle Commits inhaltlich in $ref (git cherry)"; return 0
+  fi
+  pid=$(git diff "$mb" "$b" | git patch-id --stable | cut -d' ' -f1)
+  if [ -n "$pid" ] && git log -p --no-merges "$mb..$ref" | git patch-id --stable | grep -q "^$pid "; then
+    why="Gesamt-Diff steckt als ein Commit in $ref (patch-id)"; return 0
+  fi
+  return 1
+}
+
+in_release() {  # 0 = schon drin (Grund in $why), 1 = einbauen, 2 = ohne Merge geschlossen
+  local p=$1 info state merged sha
+  why=""
+  if git merge-base --is-ancestor "pr-$p" "$ref"; then why="PR-Kopf ist Vorfahr von $ref"; return 0; fi
+  info=$(pr_info "$p")
+  if [ -z "$info" ]; then
+    echo "::warning::GitHub-API für PR #$p nicht erreichbar, prüfe nur den Inhalt"
+    content_in "$p" && return 0
+    return 1
+  fi
+  read -r state merged sha <<<"$info"
+  if [ "$merged" != "-" ]; then
+    if git cat-file -e "$sha^{commit}" 2>/dev/null && git merge-base --is-ancestor "$sha" "$ref"; then
+      why="gemergt als ${sha:0:10}, in $ref enthalten"; return 0
+    fi
+    echo "PR #$p ist gemergt (${sha:0:10}), aber noch nicht in $ref: wird weiter eingebaut"
+    return 1
+  fi
+  if [ "$state" = "closed" ]; then
+    content_in "$p" && return 0
+    return 2
+  fi
+  return 1
+}
+
+applied=""
+# Zeile: "<PR-Nummer> [branch=<Zweig im Fork>] Kommentar". Mit branch= wird statt des PR-Kopfs ein an das Release
+# angepasster Zweig aus diesem Fork genommen; ob der PR schon im Release steckt, zählt weiter am PR.
+while read -r p rest; do
+  case "$p" in ''|\#*) continue;; esac
+  git fetch -q origin "+pull/$p/head:pr-$p"
+  rc=0; in_release "$p" || rc=$?
+  if [ $rc -eq 0 ]; then echo "PR #$p ist in $ref enthalten ($why): übersprungen"; continue; fi
+  if [ $rc -eq 2 ]; then
+    echo "::error::PR #$p wurde ohne Merge geschlossen. prs.txt prüfen (Ersatz-PR?), dann neu starten."; exit 1
+  fi
+  src="pr-$p"
+  branch=$(echo "$rest" | grep -oE 'branch=[^ ]+' | cut -d= -f2 || true)
+  if [ -n "$branch" ]; then
+    git fetch -q "https://github.com/$FORK.git" "+$branch:fix-$p"; src="fix-$p"
+  fi
+  if [ "$dry" = "--dry-run" ]; then
+    echo "PR #$p ($src $(git rev-parse --short "$src")) würde eingebaut"; applied="$applied #$p"; continue
+  fi
+  if ! git merge -q --no-ff --no-edit -m "oidc-image: $ref + PR #$p" "$src"; then
+    echo "::error::Merge-Konflikt bei PR #$p ($src) auf $ref. Nichts veröffentlicht."; git merge --abort; exit 1
+  fi
+  echo "PR #$p ($src $(git rev-parse --short "$src")) zusammengeführt"; applied="$applied #$p"
+done < "$list"
+echo "Eingebaut:${applied:- keine}"
+[ -n "${GITHUB_OUTPUT:-}" ] && echo "applied=${applied# }" >> "$GITHUB_OUTPUT"
+exit 0
