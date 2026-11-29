@@ -1732,6 +1732,21 @@ pub struct StreamGroupData {
     pub created_at: String,
 }
 
+/// When each addon last fetched streams for an item: item id → addon id →
+/// fetch time. Only the last minute decides whether to fetch again
+/// (`STREAMS_TTL_SECS`), and a restart just fetches once more, so it lives in
+/// memory. Entries outlast that minute so an addon whose latest fetch
+/// returned nothing keeps its older rows hidden; rows older than a day are
+/// deleted anyway.
+static STREAM_FETCHES: LazyLock<
+    moka::sync::Cache<Uuid, Arc<HashMap<Uuid, NaiveDateTime>>>,
+> = LazyLock::new(|| {
+    moka::sync::Cache::builder()
+        .max_capacity(100_000)
+        .time_to_live(std::time::Duration::from_secs(24 * 60 * 60))
+        .build()
+});
+
 #[derive(Debug, Clone, default2::Default, Serialize, Deserialize, sqlx::FromRow)]
 pub struct Media {
     // shared
@@ -1806,6 +1821,12 @@ pub struct Media {
     pub played_percentage: Option<f64>,
     #[sqlx(skip)]
     pub sources: Option<Vec<Media>>,
+    /// The stream addons whose rows [`Media::streams`] may serve, in the
+    /// user's priority order. Set by `AddonService::refresh_streams` (or from
+    /// `AddonService::stream_scope`); `None` serves every addon's current rows.
+    #[sqlx(skip)]
+    #[serde(skip)]
+    pub stream_scope: Option<std::sync::Arc<[Uuid]>>,
     /// When this source represents a stream group in a filtered result,
     /// holds the group UUID to expose as the client-facing source ID.
     #[sqlx(skip)]
@@ -2412,6 +2433,19 @@ impl Media {
 
     pub fn is_track(&self) -> bool {
         self.kind == MediaKind::Track
+    }
+
+    /// The last probe found an HLS playlist, which a URL need not show: a
+    /// relay such as Dispatcharr redirects its channel URL to one.
+    pub fn probes_as_hls(&self) -> bool {
+        self.probe_data
+            .as_ref()
+            .and_then(|probe| {
+                probe
+                    .container
+                    .as_ref()
+            })
+            .is_some_and(|container| container.is_hls_input())
     }
 
     pub fn full_title(&self) -> String {
@@ -3533,6 +3567,24 @@ impl Media {
     /// is one group although the first and last share nothing, because they
     /// would all resolve to one stored item. Kept items stay in input order.
     pub fn dedupe_by_identity(items: Vec<Media>) -> Vec<Media> {
+        Self::dedupe_by_identity_with(
+            items
+                .into_iter()
+                .map(|m| (m, ()))
+                .collect(),
+            |_, _| {},
+        )
+        .into_iter()
+        .map(|(m, _)| m)
+        .collect()
+    }
+
+    /// `dedupe_by_identity` for items that carry a value, such as a search
+    /// rank: a dropped item's value is folded into the kept one with `fold`.
+    pub fn dedupe_by_identity_with<T>(
+        items: Vec<(Media, T)>,
+        mut fold: impl FnMut(&mut T, T),
+    ) -> Vec<(Media, T)> {
         // Union-find over indices. A union always hangs the higher root under
         // the lower one, so every group's root is its first item.
         fn root(parent: &mut [usize], mut i: usize) -> usize {
@@ -3552,7 +3604,7 @@ impl Media {
             (std::mem::Discriminant<MediaKind>, &'static str, IdValue),
             usize,
         > = HashMap::with_capacity(items.len());
-        for (i, m) in items
+        for (i, (m, _)) in items
             .iter()
             .enumerate()
         {
@@ -3566,11 +3618,96 @@ impl Media {
                 }
             }
         }
-        items
+        let roots: Vec<usize> = (0..items.len())
+            .map(|i| root(&mut parent, i))
+            .collect();
+        // A group's root is its first item, so it is already in `kept` by the
+        // time a later member folds into it.
+        let mut kept: Vec<(Media, T)> = Vec::new();
+        let mut slot: HashMap<usize, usize> = HashMap::new();
+        for (i, (m, value)) in items
             .into_iter()
             .enumerate()
-            .filter(|(i, _)| root(&mut parent, *i) == *i)
-            .map(|(_, m)| m)
+        {
+            if roots[i] == i {
+                slot.insert(i, kept.len());
+                kept.push((m, value));
+            } else {
+                fold(&mut kept[slot[&roots[i]]].1, value);
+            }
+        }
+        kept
+    }
+
+    /// Drops a movie or series that repeats an earlier one's title and year
+    /// with ids that can't tell them apart: TMDB's search lists no IMDb id
+    /// and a Stremio addon's no TMDB id, so `dedupe_by_identity` sees two
+    /// titles where there is one. Two with different ids for the same
+    /// provider stay apart (two 2010 films called Frozen), as do any without
+    /// a year. The first, from the higher-priority addon, is kept as it is.
+    pub fn dedupe_by_title_year(items: Vec<Media>) -> Vec<Media> {
+        Self::dedupe_by_title_year_with(
+            items
+                .into_iter()
+                .map(|m| (m, ()))
+                .collect(),
+            |_, _| {},
+        )
+        .into_iter()
+        .map(|(m, _)| m)
+        .collect()
+    }
+
+    /// `dedupe_by_title_year` for items that carry a value; see
+    /// `dedupe_by_identity_with`.
+    pub fn dedupe_by_title_year_with<T>(
+        items: Vec<(Media, T)>,
+        mut fold: impl FnMut(&mut T, T),
+    ) -> Vec<(Media, T)> {
+        type Key = (std::mem::Discriminant<MediaKind>, String, i32);
+        let key = |m: &Media| -> Option<Key> {
+            if !matches!(m.kind, MediaKind::Movie | MediaKind::Series) {
+                return None;
+            }
+            let year = m
+                .released_at?
+                .year();
+            Some((
+                std::mem::discriminant(&m.kind),
+                m.title
+                    .trim()
+                    .to_lowercase(),
+                year,
+            ))
+        };
+        // Per kept item: its ids, and those of every item folded into it.
+        let mut kept: Vec<(Media, T, Vec<(&'static str, IdValue)>)> = Vec::new();
+        for (item, value) in items {
+            let ids = Self::external_id_fields(&item.kind, &item.external_ids);
+            let duplicate_of = key(&item).and_then(|k| {
+                kept.iter()
+                    .position(|(other, _, other_ids)| {
+                        key(other).as_ref() == Some(&k)
+                            && !ids
+                                .iter()
+                                .any(|(path, value)| {
+                                    other_ids
+                                        .iter()
+                                        .any(|(p, v)| p == path && v != value)
+                                })
+                    })
+            });
+            match duplicate_of {
+                Some(i) => {
+                    let (_, kept_value, kept_ids) = &mut kept[i];
+                    fold(kept_value, value);
+                    kept_ids.extend(ids);
+                }
+                None => kept.push((item, value, ids)),
+            }
+        }
+        kept.into_iter()
+            .map(|(m, value, _)| (m, value))
             .collect()
     }
 
@@ -7500,6 +7637,40 @@ impl Media {
         Ok(state)
     }
 
+    /// When each addon last fetched streams for item `media_id`, as far as
+    /// this process knows (see [`STREAM_FETCHES`]).
+    pub fn stream_addons_refreshed(
+        media_id: Uuid,
+    ) -> Arc<HashMap<Uuid, NaiveDateTime>> {
+        STREAM_FETCHES
+            .get(&media_id)
+            .unwrap_or_default()
+    }
+
+    /// Records that `addons` fetched streams for item `media_id` at `at`.
+    /// Callers hold the item's stream lock, so the read-modify-write can't
+    /// lose another fetch.
+    pub fn record_stream_fetches(media_id: Uuid, addons: &[Uuid], at: NaiveDateTime) {
+        let mut fetches = (*Self::stream_addons_refreshed(media_id)).clone();
+        fetches.extend(
+            addons
+                .iter()
+                .map(|addon| (*addon, at)),
+        );
+        STREAM_FETCHES.insert(media_id, Arc::new(fetches));
+    }
+
+    /// Expires item `media_id`'s stream cache, for every addon, so the next
+    /// request fetches its streams again.
+    pub async fn invalidate_streams(db: &SqlitePool, media_id: Uuid) -> Result<()> {
+        sqlx::query("UPDATE media SET streams_refreshed_at = NULL WHERE id = ?")
+            .bind(media_id)
+            .execute(db)
+            .await?;
+        STREAM_FETCHES.invalidate(&media_id);
+        Ok(())
+    }
+
     pub async fn streams(&mut self, db: &sqlx::SqlitePool) -> Result<Vec<Media>> {
         if self
             .sources
@@ -7521,11 +7692,90 @@ impl Media {
                     .cmp(&b.idx)
             });
 
-            // Exclude Sources that predate the last refresh — they belong to a
-            // previous fetch and may have expired URLs. They stay in the DB so
-            // an ongoing playback session can still reach them by direct ID.
-            if let Some(refreshed) = self.streams_refreshed_at {
-                sources.retain(|s| s.updated_at >= refreshed);
+            // Serve an addon's rows only when the addon is in scope and they
+            // come from its latest fetch; older ones may have expired URLs.
+            // That fetch is the one in `STREAM_FETCHES`, which also covers a
+            // fetch that returned nothing, or else (after a restart) the
+            // addon's newest rows. Rows without an addon follow the item's
+            // `streams_refreshed_at`. Hidden rows stay in the DB so an ongoing
+            // playback session can still reach them by direct ID.
+            let recorded = Self::stream_addons_refreshed(self.id);
+            let mut newest: HashMap<Uuid, NaiveDateTime> = HashMap::new();
+            for s in &sources {
+                if let Some(addon) = s
+                    .stream_info
+                    .as_ref()
+                    .and_then(|si| si.addon_id)
+                {
+                    let at = newest
+                        .entry(addon)
+                        .or_insert(s.updated_at);
+                    *at = (*at).max(s.updated_at);
+                }
+            }
+            let latest_fetch = |addon: &Uuid| {
+                recorded
+                    .get(addon)
+                    .or_else(|| newest.get(addon))
+                    .copied()
+            };
+            let scope = self
+                .stream_scope
+                .as_deref();
+            sources.retain(|s| {
+                match s
+                    .stream_info
+                    .as_ref()
+                    .and_then(|si| si.addon_id)
+                {
+                    Some(addon) => {
+                        scope.is_none_or(|ids| ids.contains(&addon))
+                            && latest_fetch(&addon).is_some_and(|r| s.updated_at >= r)
+                    }
+                    None => self
+                        .streams_refreshed_at
+                        .is_none_or(|r| s.updated_at >= r),
+                }
+            });
+            if let Some(ids) = scope {
+                // Addon rows in the user's addon priority, keeping the first
+                // copy of a stream two addons both returned, numbered in that
+                // order (each fetch numbers only its own rows).
+                let rank = |s: &Media| {
+                    s.stream_info
+                        .as_ref()
+                        .and_then(|si| si.addon_id)
+                        .map(|a| {
+                            ids.iter()
+                                .position(|id| *id == a)
+                        })
+                };
+                if sources
+                    .iter()
+                    .any(|s| rank(s).is_some())
+                {
+                    sources.sort_by_key(|s| {
+                        (
+                            rank(s)
+                                .flatten()
+                                .unwrap_or(usize::MAX),
+                            s.idx,
+                        )
+                    });
+                    let mut seen = HashSet::new();
+                    sources.retain(|s| {
+                        rank(s).is_none()
+                            || crate::addons::AddonService::stream_dedup_key(s)
+                                .is_none_or(|key| seen.insert(key))
+                    });
+                    for (idx, s) in sources
+                        .iter_mut()
+                        .filter(|s| rank(s).is_some())
+                        .enumerate()
+                    {
+                        s.idx = Some(idx as i64);
+                    }
+                }
             }
 
             self.sources = Some(sources);
@@ -8406,13 +8656,24 @@ pub fn stremio_meta_to_medias(meta: sdks::stremio::Meta) -> Result<Vec<Media>> {
     // A dated `tv` listing is a scheduled, single-program virtual channel.
     // Keep the channel playable in its catalog and add a guide program below
     // it. Prefer the runtime when the addon supplies one; otherwise use a
-    // conservative 24-hour placeholder. Items absent from the next refresh
+    // conservative 24-hour placeholder. Addons without `released` may put
+    // the start time in `releaseInfo`, or mark a listing `"LIVE"` (on air
+    // now); both get a 4-hour placeholder. Items absent from the next refresh
     // are pruned.
     if media.kind == MediaKind::TvChannel {
-        if let Some(start) = meta
-            .released
-            .map(|released| released.naive_utc())
-        {
+        let schedule = match (meta.released, &meta.release_info) {
+            (Some(released), _) => {
+                Some((released.naive_utc(), chrono::Duration::hours(24)))
+            }
+            (None, Some(sdks::stremio::ReleaseInfo::StartsAt(start))) => {
+                Some((start.naive_utc(), chrono::Duration::hours(4)))
+            }
+            (None, Some(sdks::stremio::ReleaseInfo::Live)) => {
+                Some((chrono::Utc::now().naive_utc(), chrono::Duration::hours(4)))
+            }
+            (None, _) => None,
+        };
+        if let Some((start, placeholder)) = schedule {
             let mut program = media.clone();
             program.id =
                 crate::common::stable_media_uuid(&MediaKind::TvProgram, &meta.id);
@@ -8423,7 +8684,7 @@ pub fn stremio_meta_to_medias(meta: sdks::stremio::Meta) -> Result<Vec<Media>> {
                 .runtime
                 .filter(|seconds| *seconds > 0)
                 .map(chrono::Duration::seconds)
-                .unwrap_or_else(|| chrono::Duration::hours(24));
+                .unwrap_or(placeholder);
             program.live_end = Some(start + duration);
             return Ok(vec![media, program]);
         }
@@ -9670,13 +9931,14 @@ fn upcoming_is_episode_level(
 }
 
 /// SQL for "this episode is the first not-yet-aired one of a series `user_id`
-/// has started". Once an episode has aired it leaves the list (it is next up). Without a user nothing has been started, so it matches
-/// nothing.
+/// follows": one they have started, or put on their watchlist or favourites.
+/// Once an episode has aired it leaves the list (it is next up). Without a
+/// user nothing is followed, so it matches nothing.
 fn upcoming_episode_sql(user_id: Option<&Uuid>) -> String {
     let Some(id) = user_id else {
         return "0".to_string();
     };
-    // Start from the series the user has started (a few hundred at most) rather
+    // Start from the series the user follows (a few hundred at most) rather
     // than from every future episode in the library: on a 3.5M-episode database
     // that took the check from ~300 ms to under 10 ms. CROSS JOIN pins the
     // user's state rows as the outer loop, whatever the planner statistics say.
@@ -9688,7 +9950,10 @@ fn upcoming_episode_sql(user_id: Option<&Uuid>) -> String {
             CROSS JOIN media seen ON seen.id = ums.media_id \
             WHERE ums.user_id = X'{0}' \
               AND (ums.play_count > 0 OR ums.playback_position > 0) \
-              AND seen.kind = 'episode') \
+              AND seen.kind = 'episode' \
+            UNION SELECT ums.media_id FROM user_media_state ums \
+            WHERE ums.user_id = X'{0}' \
+              AND (ums.watchlist = 1 OR ums.favorite = 1)) \
           AND NOT EXISTS (SELECT 1 FROM media earlier \
             WHERE earlier.kind = 'episode' \
               AND earlier.grandparent_id = media.grandparent_id \
@@ -11206,6 +11471,83 @@ mod tests {
                     .unwrap()
                     + chrono::Duration::minutes(90)
             )
+        );
+    }
+
+    #[test]
+    fn live_stremio_listing_without_a_date_is_on_air_for_four_hours() {
+        let meta: sdks::stremio::Meta = serde_json::from_str(
+            r#"{
+                "id": "leaf:au-fox-sports-506-hd",
+                "type": "sport",
+                "name": "AU : FOX SPORTS 506 HD",
+                "releaseInfo": "LIVE"
+            }"#,
+        )
+        .unwrap();
+
+        let before = chrono::Utc::now().naive_utc();
+        let items = stremio_meta_to_medias(meta).unwrap();
+        let after = chrono::Utc::now().naive_utc();
+        let channel = items
+            .iter()
+            .find(|item| item.kind == MediaKind::TvChannel)
+            .unwrap();
+        let program = items
+            .iter()
+            .find(|item| item.kind == MediaKind::TvProgram)
+            .unwrap();
+
+        assert_eq!(program.parent_id, Some(channel.id));
+        let start = program
+            .live_start
+            .unwrap();
+        assert!(before <= start && start <= after);
+        assert_eq!(program.live_end, Some(start + chrono::Duration::hours(4)));
+    }
+
+    #[test]
+    fn stremio_listing_with_a_start_time_in_release_info_is_scheduled() {
+        let meta: sdks::stremio::Meta = serde_json::from_str(
+            r#"{
+                "id": "streamed:football-everton-liverpool-20786",
+                "type": "sport",
+                "name": "Everton vs Liverpool",
+                "releaseInfo": "29 Nov 2026 · 17:30 UTC"
+            }"#,
+        )
+        .unwrap();
+
+        let items = stremio_meta_to_medias(meta).unwrap();
+        let program = items
+            .iter()
+            .find(|item| item.kind == MediaKind::TvProgram)
+            .unwrap();
+        let start = chrono::NaiveDate::from_ymd_opt(2026, 11, 29)
+            .unwrap()
+            .and_hms_opt(17, 30, 0)
+            .unwrap();
+        assert_eq!(program.live_start, Some(start));
+        assert_eq!(program.live_end, Some(start + chrono::Duration::hours(4)));
+    }
+
+    #[test]
+    fn undated_stremio_listing_that_is_not_live_has_no_program() {
+        let meta: sdks::stremio::Meta = serde_json::from_str(
+            r#"{
+                "id": "leaf:some-channel",
+                "type": "sport",
+                "name": "Some Channel",
+                "releaseInfo": "Coming soon"
+            }"#,
+        )
+        .unwrap();
+
+        let items = stremio_meta_to_medias(meta).unwrap();
+        assert!(
+            items
+                .iter()
+                .all(|item| item.kind != MediaKind::TvProgram)
         );
     }
 
@@ -14033,6 +14375,86 @@ mod tests {
         assert_eq!(titles, vec!["Started E3"]);
     }
 
+    /// A series on the user's watchlist or favourites is followed like one
+    /// they have started, so its next unaired episode is upcoming too.
+    #[tokio::test]
+    async fn upcoming_filter_follows_watchlisted_and_favourite_series() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let db = &guard
+            .0
+            .db;
+        let uid = uuid::Uuid::new_v4();
+
+        let mut series_ids = Vec::new();
+        for (series_imdb, name) in [
+            ("tt9992101", "Watchlisted"),
+            ("tt9992102", "Favourite"),
+            ("tt9992103", "Not followed"),
+        ] {
+            let mut series = media_row(MediaKind::Series, name, series_imdb);
+            series
+                .save(db)
+                .await
+                .unwrap();
+            for (n, offset) in [(1, -7), (2, 5), (3, 12)] {
+                let ext = ExternalIds {
+                    imdb: Some(
+                        NonEmptyString::try_new(format!("{series_imdb}{n}")).unwrap(),
+                    ),
+                    ..Default::default()
+                };
+                let mut ep = Media {
+                    id: uuid::Uuid::from(&MediaIdRaw {
+                        kind: MediaKind::Episode,
+                        external_ids: ext.clone(),
+                        season: Some(1),
+                        episode: Some(n),
+                    }),
+                    title: format!("{name} E{n}"),
+                    kind: MediaKind::Episode,
+                    external_ids: ext,
+                    grandparent_id: Some(series.id),
+                    parent_idx: Some(1),
+                    idx: Some(n),
+                    released_at: Some(days_from_now(offset)),
+                    ..Default::default()
+                };
+                ep.save(db)
+                    .await
+                    .unwrap();
+            }
+            series_ids.push(series.id);
+        }
+        // Nothing watched: the series is only on the watchlist or favourites.
+        sqlx::query(
+            "INSERT INTO user_media_state (user_id, media_id, watchlist) VALUES (?1, ?2, 1)",
+        )
+        .bind(uid)
+        .bind(series_ids[0])
+        .execute(db)
+        .await
+        .unwrap();
+        insert_user_state(db, uid, series_ids[1], 0, true).await;
+
+        assert_eq!(
+            upcoming_titles(db, vec![MediaKind::Episode], Some(uid), true).await,
+            vec!["Favourite E2", "Watchlisted E2"],
+        );
+        // The marks are this user's own.
+        assert!(
+            upcoming_titles(
+                db,
+                vec![MediaKind::Episode],
+                Some(uuid::Uuid::new_v4()),
+                true
+            )
+            .await
+            .is_empty()
+        );
+    }
+
     /// For a Series collection `Upcoming` is about the series, so its
     /// episodes are those of unreleased series, not upcoming episodes.
     #[tokio::test]
@@ -14643,6 +15065,58 @@ mod relation_delete_tests {
 mod dedup_tests {
     use super::*;
     use crate::{db::MediaIdRaw, integration_test::new_test_server};
+
+    /// A search for "frozen", as AIO and TMDB answer it.
+    #[test]
+    fn search_results_with_the_same_title_and_year_and_no_conflicting_ids_are_one() {
+        let movie =
+            |title: &str, year: i32, imdb: Option<&str>, tmdb: Option<i64>| Media {
+                id: Uuid::new_v4(),
+                kind: MediaKind::Movie,
+                title: title.to_string(),
+                released_at: chrono::NaiveDate::from_ymd_opt(year, 6, 1)
+                    .and_then(|d| d.and_hms_opt(0, 0, 0)),
+                external_ids: ExternalIds {
+                    imdb: imdb
+                        .and_then(|id| NonEmptyString::try_new(id.to_string()).ok()),
+                    tmdb,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+        let results = vec![
+            // In the library, with both ids.
+            movie("Frozen", 2010, Some("tt1323045"), Some(44363)),
+            // AIO, IMDb only: another film, its IMDb id differs.
+            movie("Frozen", 2010, Some("tt1611845"), None),
+            movie("Frozen Land", 2005, Some("tt0388318"), None),
+            // TMDB, TMDB only. 95174 differs from the stored film's TMDB id,
+            // so it goes with AIO's.
+            movie("Frozen", 2010, None, Some(95174)),
+            movie("frozen land ", 2005, None, Some(18279)),
+            // Same title, another year.
+            movie("Frozen", 2005, None, Some(26041)),
+            // No year: nothing to compare.
+            Media {
+                released_at: None,
+                ..movie("Frozen Land", 2005, None, Some(1))
+            },
+        ];
+        let kept: Vec<_> = Media::dedupe_by_title_year(results.clone())
+            .into_iter()
+            .map(|m| m.id)
+            .collect();
+        assert_eq!(
+            kept,
+            [
+                results[0].id,
+                results[1].id,
+                results[2].id,
+                results[5].id,
+                results[6].id
+            ]
+        );
+    }
 
     /// Phase 2: a stored row richer than the incoming item must still be
     /// found. Stored has `{imdb, kitsu}`, keyed under its kitsu-derived id;

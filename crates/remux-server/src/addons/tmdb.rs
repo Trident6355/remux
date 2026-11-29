@@ -862,6 +862,33 @@ async fn localized_season(
     Ok(Arc::new(merged))
 }
 
+/// A movie or series overview in the metadata language. When nobody
+/// translated it, TMDB answers with an empty overview, so it falls back to the
+/// same language written for another country (`pt-PT` for `pt-BR`), then to
+/// English, as an episode does (see `localized_season`), then to the original
+/// language.
+fn overview_or_fallback(
+    overview: Option<String>,
+    metadata_language: Option<&str>,
+    original_language: &str,
+    translations: Option<&sdks::tmdb::Translations>,
+) -> Option<db::NonEmptyString> {
+    let language = metadata_language
+        .and_then(|l| {
+            l.split(['-', '_'])
+                .next()
+        })
+        .unwrap_or("en");
+    overview
+        .and_then(|o| db::NonEmptyString::try_new(o).ok())
+        .or_else(|| {
+            let translations = translations?;
+            [language, "en", original_language]
+                .into_iter()
+                .find_map(|l| translations.overview(l))
+        })
+}
+
 /// Gives each episode of a season its own TVDB and IMDb id. TMDB's season
 /// listing has none, and they are what pins an episode to the right video of
 /// an addon that numbers the show differently (Cinemeta follows IMDb/TVDB):
@@ -1457,6 +1484,7 @@ async fn fetch_tmdb_meta(
                                 .preferred_metadata_language
                                 .as_deref(),
                         ))
+                        .with_translations()
                         .with_cache(Duration::from_secs(360)),
                     )
                     .await?;
@@ -1549,9 +1577,16 @@ async fn fetch_tmdb_meta(
                 };
                 let mut patch = db::Media {
                     title: movie_details.title,
-                    description: movie_details
-                        .overview
-                        .and_then(|o| db::NonEmptyString::try_new(o).ok()),
+                    description: overview_or_fallback(
+                        movie_details.overview,
+                        config
+                            .preferred_metadata_language
+                            .as_deref(),
+                        &movie_details.original_language,
+                        movie_details
+                            .translations
+                            .as_ref(),
+                    ),
                     released_at: movie_details
                         .release_date
                         .and_then(|d| d.and_hms_opt(0, 0, 0)),
@@ -1654,6 +1689,7 @@ async fn fetch_tmdb_meta(
                                 .preferred_metadata_language
                                 .as_deref(),
                         ))
+                        .with_translations()
                         .with_cache(Duration::from_secs(360)),
                     )
                     .await?;
@@ -1753,9 +1789,16 @@ async fn fetch_tmdb_meta(
                 };
                 let mut patch = db::Media {
                     title: tv_details.name,
-                    description: tv_details
-                        .overview
-                        .and_then(|o| db::NonEmptyString::try_new(o).ok()),
+                    description: overview_or_fallback(
+                        tv_details.overview,
+                        config
+                            .preferred_metadata_language
+                            .as_deref(),
+                        &tv_details.original_language,
+                        tv_details
+                            .translations
+                            .as_ref(),
+                    ),
                     released_at: tv_details
                         .first_air_date
                         .and_then(|d| d.and_hms_opt(0, 0, 0)),
@@ -2009,21 +2052,13 @@ async fn fetch_tmdb_season_meta(
     let Some(season) = season_data else {
         return Ok(None);
     };
-    let mut patch = db::Media::default();
-    if let Some(url) = tmdb_image(
-        season
-            .poster_path
-            .as_deref(),
-        db::ImageKind::Primary,
-    ) {
-        patch.set_image(db::ImageKind::Primary, url);
-    }
-    patch.external_ids = tmdb_external_ids(
-        season.id,
-        season
-            .external_ids
-            .as_ref(),
-    );
+    // Everything the series tree gives the season (see `From<&Season>`): a
+    // full refresh clears whatever this answer leaves out. Except the title,
+    // which the tree already set and this answer should not overwrite.
+    let mut patch = db::Media {
+        title: String::new(),
+        ..db::Media::from(season)
+    };
     match client
         .execute(
             sdks::tmdb::SeasonExternalIdsEndpoint {
@@ -2127,6 +2162,9 @@ async fn search_tmdb_movie(
         .execute(sdks::tmdb::SearchMovieEndpoint {
             query: query.to_string(),
             year: None,
+            language: config
+                .preferred_metadata_language
+                .clone(),
         })
         .await?;
     Ok(resp
@@ -2151,6 +2189,9 @@ async fn search_tmdb_series(
     let resp = client
         .execute(sdks::tmdb::SearchTvEndpoint {
             query: query.to_string(),
+            language: config
+                .preferred_metadata_language
+                .clone(),
         })
         .await?;
     Ok(resp
@@ -3020,6 +3061,104 @@ mod tests {
         );
     }
 
+    /// A movie or series without an overview in the metadata language takes
+    /// the same language from another country, else English, before the
+    /// original language.
+    #[tokio::test]
+    async fn untranslated_overview_falls_back_to_the_language_then_english() {
+        let tmdb = httpmock::MockServer::start();
+        let translations = |entries: &[(&str, &str)]| {
+            serde_json::json!({
+                "translations": entries.iter().map(|(lang, overview)| serde_json::json!({
+                    "iso_3166_1": "XX", "iso_639_1": lang, "data": { "overview": overview }
+                })).collect::<Vec<_>>()
+            })
+        };
+        fn asks_for_translations(req: &httpmock::prelude::HttpMockRequest) -> bool {
+            req.query_params
+                .as_ref()
+                .is_some_and(|q| {
+                    q.iter()
+                        .any(|(k, v)| {
+                            k == "append_to_response" && v.contains("translations")
+                        })
+                })
+        }
+        tmdb.mock(|when, then| {
+            when.path("/movie/900401")
+                .query_param("language", "es-ES")
+                .matches(asks_for_translations);
+            then.status(200)
+                .json_body(serde_json::json!({
+                    "id": 900401,
+                    "title": "Película",
+                    "adult": false,
+                    "original_language": "ja",
+                    "overview": "",
+                    "translations": translations(&[
+                        ("es", ""),
+                        ("en", "In English."),
+                        ("ja", "日本語で。"),
+                    ])
+                }));
+        });
+        tmdb.mock(|when, then| {
+            when.path("/tv/900402")
+                .query_param("language", "es-ES")
+                .matches(asks_for_translations);
+            then.status(200)
+                .json_body(serde_json::json!({
+                    "id": 900402,
+                    "name": "Serie",
+                    "original_language": "ko",
+                    "overview": "",
+                    "translations": translations(&[
+                        ("ko", "한국어로."),
+                        ("en", "In English."),
+                        ("es", "En español de México."),
+                    ])
+                }));
+        });
+        let guard = ctx_with_tmdb(&tmdb).await;
+        let config = crate::api::ServerConfiguration {
+            preferred_metadata_language: Some("es-ES".into()),
+            ..Default::default()
+        };
+        let overview = |kind, tmdb_id| {
+            let media = db::Media {
+                kind,
+                external_ids: db::ExternalIds {
+                    tmdb: Some(tmdb_id),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let (ctx, config) = (&guard.0, &config);
+            async move {
+                TmdbAddon
+                    .meta_fetch(&media, ctx, config)
+                    .await
+                    .unwrap()
+                    .expect("patch")
+                    .description
+                    .map(String::from)
+            }
+        };
+
+        assert_eq!(
+            overview(db::MediaKind::Movie, 900401)
+                .await
+                .as_deref(),
+            Some("In English.")
+        );
+        assert_eq!(
+            overview(db::MediaKind::Series, 900402)
+                .await
+                .as_deref(),
+            Some("En español de México.")
+        );
+    }
+
     fn season_json(episodes: &[(i64, &str, &str)]) -> serde_json::Value {
         serde_json::json!({
             "id": 1, "season_number": 1, "name": "Season 1",
@@ -3135,5 +3274,72 @@ mod tests {
             "Episode 1"
         );
         default.assert_hits(1);
+    }
+
+    /// A replace-all refresh clears what no addon returns, so the season
+    /// answer has to carry the date and overview the series tree gave the
+    /// season. Without them every season lost its date and `/Shows/{id}/Seasons`
+    /// came back empty.
+    #[tokio::test]
+    async fn full_refresh_keeps_the_season_date_from_the_series_list() {
+        let tmdb = httpmock::MockServer::start();
+        tmdb.mock(|when, then| {
+            when.path("/tv/900401");
+            then.status(200)
+                .json_body(serde_json::json!({
+                    "id": 900401,
+                    "name": "Show",
+                    "seasons": [{
+                        "id": 9004011,
+                        "name": "Season 1",
+                        "season_number": 1,
+                        "air_date": "2005-03-24",
+                        "overview": "The first season."
+                    }]
+                }));
+        });
+        let guard = ctx_with_tmdb(&tmdb).await;
+        let series = db::Media {
+            kind: db::MediaKind::Series,
+            title: "Show".to_string(),
+            external_ids: db::ExternalIds {
+                tmdb: Some(900401),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let aired = chrono::NaiveDate::from_ymd_opt(2005, 3, 24)
+            .unwrap()
+            .and_hms_opt(0, 0, 0);
+        // The season as the series tree builds it before its own refresh.
+        let mut season = db::Media {
+            kind: db::MediaKind::Season,
+            title: "Season 1".to_string(),
+            idx: Some(1),
+            parent_id: Some(series.id),
+            grandparent: Some(std::sync::Arc::new(series)),
+            description: db::NonEmptyString::try_new("The first season").ok(),
+            released_at: aired,
+            digital_released_at: aired,
+            ..Default::default()
+        };
+
+        let patch = TmdbAddon
+            .meta_fetch(&season, &guard.0, &Default::default())
+            .await
+            .unwrap()
+            .expect("season patch");
+        crate::addons::clear_missing(&mut season, &patch);
+        crate::addons::apply_meta(&mut season, patch, true);
+
+        assert_eq!(season.released_at, aired);
+        assert_eq!(season.digital_released_at, aired);
+        assert_eq!(
+            season
+                .description
+                .as_deref()
+                .map(String::as_str),
+            Some("The first season.")
+        );
     }
 }

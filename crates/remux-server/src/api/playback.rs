@@ -736,6 +736,28 @@ async fn items_playbackinfo_inner(
                 "rtsp".to_string(),
             ));
         }
+        // A live HLS playlist the client can't open itself is remuxed into
+        // our own HLS. Proxied as is, its relative segment URLs would resolve
+        // against our stream URL.
+        if cfg.is_live
+            && !source.is_passthrough()
+            && source
+                .container
+                .as_ref()
+                .is_some_and(|container| container.is_hls_input())
+            && effective_stream
+                .stream_info
+                .as_ref()
+                .and_then(|si| {
+                    si.descriptor
+                        .client_reachable_url()
+                })
+                .is_none()
+        {
+            transcode_reasons.insert(api::TranscodeReason::ContainerNotSupported(
+                "hls".to_string(),
+            ));
+        }
 
         debug!(
             stream_id = %stream.id,
@@ -743,15 +765,23 @@ async fn items_playbackinfo_inner(
             "playback decision"
         );
 
-        match build_transcode_decision(
-            &source,
-            &transcode_reasons,
-            effective_sub_idx,
-            &q,
-            &session,
-            &cfg,
-            allow_subtitle_extraction,
-        ) {
+        // A playlist the client plays itself has nothing to transcode from:
+        // ffmpeg can't read it either.
+        let decision = if source.is_passthrough() {
+            transcode_reasons = Default::default();
+            TranscodeDecision::DirectPlay
+        } else {
+            build_transcode_decision(
+                &source,
+                &transcode_reasons,
+                effective_sub_idx,
+                &q,
+                &session,
+                &cfg,
+                allow_subtitle_extraction,
+            )
+        };
+        match decision {
             TranscodeDecision::DirectPlay => {
                 // These are server capabilities, not the mode selected for this
                 // request. Keep permitted processing available so the client can
@@ -765,6 +795,9 @@ async fn items_playbackinfo_inner(
                 source.supports_direct_stream = true;
                 source.transcoding_url = None;
                 source.transcoding_container = None;
+                if source.is_passthrough() {
+                    source.supports_transcoding = false;
+                }
             }
             TranscodeDecision::Transcode(outcome) => outcome.apply_to(&mut source),
         }
@@ -1599,6 +1632,29 @@ async fn videos_stream_inner(
         || resolved_codecs.direct_play_only
     {
         record_served(ServedPlayback::Direct);
+        // A live HLS playlist is only played statically when the client plays
+        // it itself (`ProbeOrigin::Passthrough`), or when it probed as HLS and
+        // the client can reach it, whatever its URL says. Proxied, its
+        // relative variant and segment URLs would resolve against our own URL.
+        if let Some(url) = descriptor
+            .passthrough_hls_url()
+            .or_else(|| {
+                media
+                    .probes_as_hls()
+                    .then(|| descriptor.client_reachable_url())
+                    .flatten()
+            })
+            && db::Media::get_by_id(
+                &state
+                    .ctx
+                    .db,
+                &id,
+            )
+            .await?
+            .is_some_and(|item| item.is_live())
+        {
+            return Ok(axum::response::Redirect::temporary(url).into_response());
+        }
         // If the producing addon has http_redirect_stream enabled, issue a 302
         // directly to the stream URL instead of proxying bytes through remux —
         // unless the URL's host is only reachable from remux's own network, in
@@ -1784,6 +1840,7 @@ async fn videos_stream_inner(
 
     let params = crate::playback::engine::ProgressiveTranscodeParams {
         input_url: url,
+        input_is_hls: media.probes_as_hls(),
         container: container.clone(),
         video_codec: video_codec.clone(),
         audio_codec: audio_codec.clone(),
@@ -2877,7 +2934,7 @@ mod tests {
                 .into(),
             },
             resources: vec![ResourceType::Stream],
-            types: vec![],
+            types: None,
             enabled: true,
             priority: 0,
             system: false,
@@ -2962,7 +3019,7 @@ mod tests {
                 .into(),
             },
             resources: vec![ResourceType::Stream],
-            types: vec![],
+            types: None,
             enabled: true,
             priority: 0,
             system: false,
@@ -4450,6 +4507,60 @@ mod tests {
         );
     }
 
+    /// A Dispatcharr channel URL names no `.m3u8` but redirects to a playlist
+    /// with relative segment URLs. On a host only we reach, the browser can't
+    /// open it, and proxied its segments would resolve against our URL, so it
+    /// is remuxed into our own HLS.
+    #[tokio::test]
+    async fn a_live_hls_source_the_client_cannot_reach_is_remuxed_to_hls() {
+        let (server, guard, token) = authenticated_server().await;
+        // A loopback host stands in for a tailnet one: both are internal, and
+        // the cached probe is only reused while the source answers.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap();
+        let addr = listener
+            .local_addr()
+            .unwrap();
+        tokio::spawn(async move {
+            let app = axum::Router::new().fallback(|| async { "#EXTM3U\n" });
+            axum::serve(listener, app)
+                .await
+                .unwrap();
+        });
+        let url = format!("http://{addr}/proxy/ts/stream/abc?output_format=hls");
+        let mut media = crate::integration_test::insert_test_source_with_container(
+            &guard.0,
+            crate::db::MediaKind::TvChannel,
+            VideoContainer::Other("hls".to_string()),
+        )
+        .await;
+        media.stream_info = Some(crate::stream::StreamInfo {
+            descriptor: crate::stream::StreamDescriptor::http(url),
+            ..Default::default()
+        });
+        media
+            .save(
+                &guard
+                    .0
+                    .db,
+            )
+            .await
+            .unwrap();
+
+        let body = playback_info(&server, &token, media.id, web_client_profile()).await;
+        let source = &body["MediaSources"][0];
+        assert_eq!(source["SupportsDirectPlay"], false, "{source}");
+        let transcoding_url = source["TranscodingUrl"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(
+            transcoding_url.contains("/master.m3u8")
+                && transcoding_url.contains("VideoCodec=copy"),
+            "{source}"
+        );
+    }
+
     /// The same profile still direct plays a source it lists.
     #[tokio::test]
     async fn mp4_h264_aac_source_still_direct_plays_in_a_browser() {
@@ -4485,6 +4596,66 @@ mod tests {
         let body = playback_info(&server, &token, media.id, profile).await;
         let source = &body["MediaSources"][0];
         assert_eq!(source["SupportsDirectPlay"], true, "{source}");
+    }
+
+    /// The passthrough is only for the playlists ffmpeg refuses by mistake
+    /// (`is_rejected_master_playlist`): a live playlist that is simply
+    /// unreachable still fails, here rather than later in the player.
+    #[tokio::test]
+    async fn a_live_hls_playlist_that_cannot_be_reached_still_fails() {
+        let (server, guard, token) = authenticated_server().await;
+        let db = &guard
+            .0
+            .db;
+        // `.example` never resolves.
+        let playlist = "https://live.example/channel/master.m3u8";
+        let mut channel = crate::db::Media {
+            title: "Unreachable Channel".to_string(),
+            kind: crate::db::MediaKind::TvChannel,
+            ..Default::default()
+        };
+        channel
+            .save(db)
+            .await
+            .unwrap();
+        let mut stream = crate::db::Media {
+            title: "720p".to_string(),
+            kind: crate::db::MediaKind::Stream,
+            parent_id: Some(channel.id),
+            stream_info: Some(crate::stream::StreamInfo {
+                descriptor: crate::stream::StreamDescriptor::http(playlist),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        stream
+            .save(db)
+            .await
+            .unwrap();
+
+        server
+            .post(&format!("/items/{}/playbackinfo", channel.id))
+            .add_header(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_str(&auth_header_with_token(&token)).unwrap(),
+            )
+            .json(&json!({ "DeviceProfile": web_client_profile() }))
+            .expect_failure()
+            .await
+            .assert_status(StatusCode::INTERNAL_SERVER_ERROR);
+
+        // Played statically, which only a passthrough source is, a live HLS
+        // playlist is a redirect: proxied, its relative variant and segment
+        // URLs would resolve against our own URL.
+        let resp = server
+            .get(&format!(
+                "/videos/{}/stream?Static=true&ApiKey={token}",
+                channel.id
+            ))
+            .expect_failure()
+            .await;
+        resp.assert_status(StatusCode::TEMPORARY_REDIRECT);
+        assert_eq!(resp.header("location"), playlist);
     }
 
     /// `enable_direct_play: false` must force transcoding even with a matching
@@ -5923,7 +6094,7 @@ mod tests {
                 config: serde_json::json!({}).into(),
             },
             resources: vec![ResourceType::Stream],
-            types: vec![],
+            types: None,
             enabled: true,
             priority: 0,
             system: false,

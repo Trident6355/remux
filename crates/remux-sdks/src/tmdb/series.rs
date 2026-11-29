@@ -65,6 +65,7 @@ pub struct Series {
     pub images: Option<super::Images>,
     pub content_ratings: Option<SeriesContentRatings>,
     pub videos: Option<super::Videos>,
+    pub translations: Option<super::Translations>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -115,6 +116,14 @@ impl SeriesEndpoint {
         self.append_to_response
             .push("videos".to_string());
         self.include_video_language = Some(languages.into());
+        self
+    }
+
+    /// Also fetches the overview in every language, for when the request's
+    /// `language` has none.
+    pub fn with_translations(mut self) -> Self {
+        self.append_to_response
+            .push("translations".to_string());
         self
     }
 }
@@ -278,6 +287,7 @@ pub struct SeriesSearchResponse {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SearchTvEndpoint {
     pub query: String,
+    pub language: Option<String>,
 }
 
 impl Endpoint for SearchTvEndpoint {
@@ -437,6 +447,27 @@ mod tests {
             ep.query()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn tv_search_sends_its_language_only_when_set() {
+        let ep = SearchTvEndpoint {
+            query: "dark".into(),
+            language: Some("de".into()),
+        };
+        assert_eq!(ep.path(), "search/tv");
+        assert_eq!(
+            ep.query(),
+            vec![
+                ("query".to_string(), "dark".to_string()),
+                ("language".to_string(), "de".to_string()),
+            ]
+        );
+        let ep = SearchTvEndpoint {
+            language: None,
+            ..ep
+        };
+        assert_eq!(ep.query(), vec![("query".to_string(), "dark".to_string())]);
     }
 
     #[test]
