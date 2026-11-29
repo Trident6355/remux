@@ -80,10 +80,17 @@ while read -r p rest; do
     echo "::error::PR #$p wurde ohne Merge geschlossen. prs.txt prüfen (Ersatz-PR?), dann neu starten."; exit 1
   fi
   src="pr-$p"
-  branch=$(echo "$rest" | grep -oE 'branch=[^ ]+' | cut -d= -f2 || true)
-  if [ -n "$branch" ]; then
-    git fetch -q "https://github.com/$FORK.git" "+$branch:fix-$p"; src="fix-$p"
-  fi
+  # branch=A,B,…: angepasste Zweige des Forks, ältester zuerst. Genommen wird der letzte, dessen upstream-Stand schon in
+  # <ref> steckt (A für das laufende Release, B z. B. schon an upstream main für das nächste); passt keiner, der erste.
+  branches=$(echo "$rest" | grep -oE 'branch=[^ ]+' | cut -d= -f2 | tr , ' ' || true)
+  i=0
+  for b in $branches; do
+    i=$((i + 1))
+    git fetch -q "https://github.com/$FORK.git" "+$b:fix-$p-$i"
+    if [ $i -eq 1 ] || git merge-base --is-ancestor "$(git merge-base "fix-$p-$i" origin/main)" "$ref"; then
+      src="fix-$p-$i"
+    fi
+  done
   # Zweigt der PR von einem upstream-Stand ab, der neuer ist als <ref> (z. B. von main nach dem Release), brächte ein Merge
   # fremde, noch unveröffentlichte main-Commits mit (auch per Squash übernommene PRs ein zweites Mal). Dann nur die
   # eigenen Commits des PRs übernehmen.

@@ -1,8 +1,9 @@
 # PRs von lostb1t/remux, die das Image zusätzlich zum Release enthält (eine Nummer je Zeile, Rest ist Kommentar).
 # Was schon im Release steckt, überspringt der Workflow von selbst. branch=<Zweig> nimmt statt des PR-Kopfs einen an
-# das Release angepassten Zweig dieses Forks (fällt weg, sobald der PR im Release ist).
+# das Release angepassten Zweig dieses Forks (fällt weg, sobald der PR im Release ist); mehrere mit Komma, ältester
+# zuerst: genommen wird der letzte, dessen upstream-Stand schon im Release steckt.
 649  OpenID-Connect-Anmeldung
-704  branch=oidc-image/pr704  Listen des genannten Kontos bei Admin/API-Schlüssel (ersetzt #703)
+704  branch=oidc-image/pr704,oidc-image/pr704-main  Listen des genannten Kontos bei Admin/API-Schlüssel (ersetzt #703)
 725  Staffel sichtbar, sobald eine Folge erschienen ist
 740  Medieninfo zeigt echte Quellen (späteres getItem ohne Fields)
 741  Anzeige-Einstellungen je Konto (Startseite)
