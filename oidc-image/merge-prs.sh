@@ -13,6 +13,7 @@
 #      übernommen).
 # Gemergt, aber noch in keinem Release: wird weiter eingebaut.
 # Ohne Merge geschlossen und Inhalt nicht im Release: Abbruch (prs.txt prüfen, Ersatz-PR?).
+# Einbauen: per Merge; zweigt der PR von einem upstream-Stand nach <ref> ab, nur seine eigenen Commits (cherry-pick).
 # GH_TOKEN wird genutzt, wenn gesetzt; ohne geht es auch.
 set -euo pipefail
 
@@ -83,13 +84,30 @@ while read -r p rest; do
   if [ -n "$branch" ]; then
     git fetch -q "https://github.com/$FORK.git" "+$branch:fix-$p"; src="fix-$p"
   fi
+  # Zweigt der PR von einem upstream-Stand ab, der neuer ist als <ref> (z. B. von main nach dem Release), brächte ein Merge
+  # fremde, noch unveröffentlichte main-Commits mit (auch per Squash übernommene PRs ein zweites Mal). Dann nur die
+  # eigenen Commits des PRs übernehmen.
+  base=$(git merge-base "$src" origin/main)
+  if git merge-base --is-ancestor "$base" "$ref"; then how=merge; else how=pick; fi
   if [ "$dry" = "--dry-run" ]; then
-    echo "PR #$p ($src $(git rev-parse --short "$src")) würde eingebaut"; applied="$applied #$p"; continue
+    echo "PR #$p ($src $(git rev-parse --short "$src"), $how) würde eingebaut"; applied="$applied #$p"; continue
   fi
-  if ! git merge -q --no-ff --no-edit -m "oidc-image: $ref + PR #$p" "$src"; then
-    echo "::error::Merge-Konflikt bei PR #$p ($src) auf $ref. Nichts veröffentlicht."; git merge --abort; exit 1
+  if [ $how = merge ]; then
+    if ! git merge -q --no-ff --no-edit -m "oidc-image: $ref + PR #$p" "$src"; then
+      echo "::error::Merge-Konflikt bei PR #$p ($src) auf $ref. Nichts veröffentlicht."; git merge --abort; exit 1
+    fi
+    echo "PR #$p ($src $(git rev-parse --short "$src")) zusammengeführt"
+  else
+    commits=$(git rev-list --reverse --no-merges "$base..$src")
+    # shellcheck disable=SC2086
+    if ! git cherry-pick -x $commits >/dev/null; then
+      echo "::error::Konflikt beim Übernehmen der Commits von PR #$p ($src) auf $ref. Nichts veröffentlicht."
+      git cherry-pick --abort; exit 1
+    fi
+    echo "PR #$p ($src $(git rev-parse --short "$src")): $(echo $commits | wc -w | tr -d ' ') eigene Commits übernommen" \
+      "(zweigt von upstream ${base:0:10} nach $ref ab)"
   fi
-  echo "PR #$p ($src $(git rev-parse --short "$src")) zusammengeführt"; applied="$applied #$p"
+  applied="$applied #$p"
 done < "$list"
 echo "Eingebaut:${applied:- keine}"
 [ -n "${GITHUB_OUTPUT:-}" ] && echo "applied=${applied# }" >> "$GITHUB_OUTPUT"
