@@ -2147,8 +2147,7 @@ pub async fn item_for_user(
                             .ctx
                             .db,
                         Some(
-                            session
-                                .user
+                            user
                                 .id,
                         ),
                     )
@@ -2291,8 +2290,7 @@ pub async fn item_for_user(
                             .ctx
                             .db,
                         Some(
-                            session
-                                .user
+                            user
                                 .id,
                         ),
                     )
