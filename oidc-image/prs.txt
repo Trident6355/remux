@@ -9,4 +9,5 @@
 741  Anzeige-Einstellungen je Konto (Startseite)
 748  Geratene 10-Bit-Fassung nicht vor direkt abspielbarer (Fassungswahl vor der Probe)
 749  Neue Folgen auch für Serien auf Merkliste/Favoriten (Kalender)
+759  branch=oidc-image/dashboard-version  Wiedergabeart im Dashboard (bis 0.43) + gespielte Fassung (eigener Commit, noch kein PR: fällt mit 0.43 weg)
 762  Gesehen markieren speichert UTC statt Ortszeit (LastPlayedDate eine Stunde in der Zukunft)
