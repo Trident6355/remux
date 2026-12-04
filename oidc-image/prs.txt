@@ -4,4 +4,4 @@
 # zuerst: genommen wird der letzte, dessen upstream-Stand schon im Release steckt.
 649  branch=oidc-image/pr649-043  OpenID-Connect-Anmeldung (an 0.43.0 angepasst: Config-Felder neben Analytics)
 704  branch=oidc-image/pr704-043  Listen des genannten Kontos bei Admin/API-Schlüssel (ersetzt #703; an 0.43.0 angepasst)
-725  Staffel sichtbar, sobald eine Folge erschienen ist
+725  branch=oidc-image/pr725-043  Staffel sichtbar, sobald eine Folge erschienen ist (Commit auf 0.43.0; der PR-Kopf ist ein Merge mit main)
