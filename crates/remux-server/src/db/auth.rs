@@ -578,22 +578,9 @@ impl AuthSession {
         &self,
         db: &SqlitePool,
     ) -> Option<remux_sdks::remux::MetadataLanguage> {
-        let config = &self
-            .user
-            .configuration
-            .as_ref()?
-            .0;
-        config
-            .remux
-            .as_ref()?
-            .metadata_language
-            .as_ref()?;
-        let server = db::Settings::get_config_or_default(db).await;
-        config.metadata_language_override(
-            server
-                .preferred_metadata_language
-                .as_deref(),
-        )
+        self.user
+            .metadata_language(db)
+            .await
     }
     /// The language an admin's edit applies to: `requested` when given,
     /// otherwise their own metadata language. `None` means the server
@@ -626,6 +613,43 @@ impl AuthSession {
         db: &SqlitePool,
         media: impl IntoIterator<Item = &'a db::Media>,
     ) -> db::Translations {
+        self.user
+            .translations(db, media)
+            .await
+    }
+}
+
+impl super::User {
+    /// This user's metadata language when it differs from the server
+    /// default.
+    pub async fn metadata_language(
+        &self,
+        db: &SqlitePool,
+    ) -> Option<remux_sdks::remux::MetadataLanguage> {
+        let config = &self
+            .configuration
+            .as_ref()?
+            .0;
+        config
+            .remux
+            .as_ref()?
+            .metadata_language
+            .as_ref()?;
+        let server = db::Settings::get_config_or_default(db).await;
+        config.metadata_language_override(
+            server
+                .preferred_metadata_language
+                .as_deref(),
+        )
+    }
+
+    /// What this user sees instead of the server-language text and Primary
+    /// image of `media`, for turning it into a response.
+    pub async fn translations<'a>(
+        &self,
+        db: &SqlitePool,
+        media: impl IntoIterator<Item = &'a db::Media>,
+    ) -> db::Translations {
         db::Translations::load(
             db,
             self.metadata_language(db)
@@ -641,10 +665,28 @@ impl AuthSession {
 impl FromRequestParts<AppState> for AuthSession {
     type Rejection = ApiError;
 
+    /// Resolved once per request: a handler that also takes [`TargetUser`]
+    /// extracts the session twice, and each resolve touches the device row.
     async fn from_request_parts(
         parts: &mut Parts,
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
+        if let Some(session) = parts
+            .extensions
+            .get::<AuthSession>()
+        {
+            return Ok(session.clone());
+        }
+        let session = Self::resolve(parts, state).await?;
+        parts
+            .extensions
+            .insert(session.clone());
+        Ok(session)
+    }
+}
+
+impl AuthSession {
+    async fn resolve(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
         let jfauth = JellyfinAuthHeader::from_request_parts(parts, state).await?;
         let token = jfauth
             .token

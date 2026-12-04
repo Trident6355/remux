@@ -16,21 +16,8 @@ use axum_anyhow::ApiResult as Result;
 use tracing::warn;
 
 /// A private playlist is readable only by its owner and admins.
-pub(crate) fn require_playlist_read(
-    media: &db::Media,
-    session: &auth::AuthSession,
-) -> Result<()> {
-    if !media.public
-        && media.user_id
-            != Some(
-                session
-                    .user
-                    .id,
-            )
-        && !session
-            .user
-            .is_admin
-    {
+pub(crate) fn require_playlist_read(media: &db::Media, user: &db::User) -> Result<()> {
+    if !media.public && media.user_id != Some(user.id) && !user.is_admin {
         return Err(anyhow::anyhow!("Access denied").context_forbidden("Access denied"));
     }
     Ok(())
@@ -319,7 +306,7 @@ pub async fn get_playlist_items(
     .context_bad_request("DB error")?
     .filter(|m| m.kind == db::MediaKind::Playlist)
     .context_not_found("Playlist not found")?;
-    require_playlist_read(&media, &session)?;
+    require_playlist_read(&media, &session.user)?;
 
     let relations = db::MediaRelation::get_playlist_items(
         &state
