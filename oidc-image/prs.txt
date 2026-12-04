@@ -2,12 +2,6 @@
 # Was schon im Release steckt, überspringt der Workflow von selbst. branch=<Zweig> nimmt statt des PR-Kopfs einen an
 # das Release angepassten Zweig dieses Forks (fällt weg, sobald der PR im Release ist); mehrere mit Komma, ältester
 # zuerst: genommen wird der letzte, dessen upstream-Stand schon im Release steckt.
-649  OpenID-Connect-Anmeldung
-704  branch=oidc-image/pr704,oidc-image/pr704-main  Listen des genannten Kontos bei Admin/API-Schlüssel (ersetzt #703)
+649  branch=oidc-image/pr649-043  OpenID-Connect-Anmeldung (an 0.43.0 angepasst: Config-Felder neben Analytics)
+704  branch=oidc-image/pr704-043  Listen des genannten Kontos bei Admin/API-Schlüssel (ersetzt #703; an 0.43.0 angepasst)
 725  Staffel sichtbar, sobald eine Folge erschienen ist
-740  Medieninfo zeigt echte Quellen (späteres getItem ohne Fields)
-741  Anzeige-Einstellungen je Konto (Startseite)
-748  Geratene 10-Bit-Fassung nicht vor direkt abspielbarer (Fassungswahl vor der Probe)
-749  Neue Folgen auch für Serien auf Merkliste/Favoriten (Kalender)
-759  branch=oidc-image/dashboard-version  Wiedergabeart im Dashboard: 0.42.0 + Upstream-Commits bis 83fe0ee5 (wie Build #15, ohne #741-Doppel) + 96264c6f + 5b7a7c92; nur Upstream-Code, entfällt mit 0.43
-762  Gesehen markieren speichert UTC statt Ortszeit (LastPlayedDate eine Stunde in der Zukunft)
