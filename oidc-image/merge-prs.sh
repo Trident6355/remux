@@ -68,6 +68,15 @@ in_release() {  # 0 = schon drin (Grund in $why), 1 = einbauen, 2 = ohne Merge g
   return 1
 }
 
+# Der Workflow klont upstream als Teilklon (--filter=blob:none). Inhalte, die nur in einem PR-Kopf oder im Fork stehen,
+# kann Git beim Merge nicht bei upstream nachladen („not our ref“, Build 47 auf v0.44.0). Darum hier einmal vollständig
+# machen: Filter aus, Release-Stand ohne Filter neu holen; alle folgenden fetch-Aufrufe holen dann ganze Objekte.
+if [ "$(git config --get remote.origin.promisor || true)" = true ]; then
+  git config --unset remote.origin.partialclonefilter || true
+  git config remote.origin.promisor false
+  git fetch -q --refetch origin "+refs/tags/$ref:refs/tags/$ref" 2>/dev/null || git fetch -q --refetch origin "$ref"
+fi
+
 applied=""
 # Zeile: "<PR-Nummer> [branch=<Zweig im Fork>] Kommentar". Mit branch= wird statt des PR-Kopfs ein an das Release
 # angepasster Zweig aus diesem Fork genommen; ob der PR schon im Release steckt, zählt weiter am PR.
