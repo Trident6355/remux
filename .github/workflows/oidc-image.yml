@@ -1,4 +1,5 @@
 # Remux mit OIDC (lostb1t/remux#649) als Docker-Image, automatisch zu jedem neuen Remux-Release.
+# Steht in oidc-image/nightly ein Nightly-Tag, wird stattdessen dieser Stand gebaut, bis ein neueres Release erscheint.
 #
 # Ablauf: neuestes Release von lostb1t/remux holen -> PRs aus oidc-image/prs.txt darauflegen (was schon im Release
 # steckt, wird übersprungen) -> Tests -> Server und Dashboard bauen -> auf das offizielle Release-Image legen ->
@@ -51,9 +52,27 @@ jobs:
         run: |
           set -euo pipefail
           v="${{ inputs.version }}"
-          [ -n "$v" ] || v=$(gh release view --repo "$UPSTREAM" --json tagName -q .tagName)
-          v="${v#v}"
+          base_image=""
+          if [ -z "$v" ]; then
+            v=$(gh release view --repo "$UPSTREAM" --json tagName -q .tagName)
+            v="${v#v}"
+            # Nightly-Fixierung (oidc-image/nightly): gilt, solange kein Release neuer ist als ihr Basis-Stand.
+            read -r pin pin_image _ < <(grep -vE '^[[:space:]]*(#|$)' ci/oidc-image/nightly 2>/dev/null || true) || true
+            if [ -n "${pin:-}" ]; then
+              pin_base="${pin%%-nightly*}"
+              if [ "$(printf '%s\n%s\n' "$pin_base" "$v" | sort -V | tail -1)" = "$pin_base" ]; then
+                echo "Nightly $pin statt Release $v (oidc-image/nightly)"
+                v="$pin"; base_image="ghcr.io/lostb1t/remux@$pin_image"
+              else
+                echo "Release $v ist neuer als $pin_base: Nightly $pin entfällt (oidc-image/nightly aufräumen)"
+              fi
+            fi
+          fi
+          case "$v" in *-nightly*) tag="$v" ;; *) tag="v$v" ;; esac
+          [ -n "$base_image" ] || base_image="ghcr.io/lostb1t/remux:$v"
           echo "version=$v" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "base_image=$base_image" >> "$GITHUB_OUTPUT"
           echo "${{ github.token }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin >/dev/null
           if [ "${{ inputs.force }}" != "true" ] && docker manifest inspect "$IMAGE:$v-oidc" >/dev/null 2>&1; then
             echo "Image $IMAGE:$v-oidc gibt es schon, nichts zu tun."
@@ -68,15 +87,16 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           V: ${{ steps.plan.outputs.version }}
+          TAG: ${{ steps.plan.outputs.tag }}
         run: |
           set -euo pipefail
-          git clone -q --filter=blob:none --branch "v$V" "https://github.com/$UPSTREAM.git" src
+          git clone -q --filter=blob:none --branch "$TAG" "https://github.com/$UPSTREAM.git" src
           cd src
           git config user.name "oidc-image"
           git config user.email "oidc-image@users.noreply.github.com"
           # PRs aus prs.txt darauflegen; was schon im Release steckt (auch als Squash/Rebase übernommen), entfällt.
           # Regeln und Prüfung in oidc-image/merge-prs.sh (liegt im Zweig, also ohne Workflow-Upload änderbar).
-          bash ../ci/oidc-image/merge-prs.sh "v$V" ../ci/oidc-image/prs.txt
+          bash ../ci/oidc-image/merge-prs.sh "$TAG" ../ci/oidc-image/prs.txt
           # Häufigster Merge-Rest: eine Abhängigkeit, die Release und PR beide ergänzt haben, steht doppelt in einer
           # Cargo.toml (z. B. sha2). Identische Zeilen im selben Abschnitt werden entfernt, abweichende brechen ab.
           python3 - <<'PY'
@@ -142,6 +162,7 @@ jobs:
         if: steps.plan.outputs.build == 'true'
         env:
           V: ${{ steps.plan.outputs.version }}
+          BASE_IMAGE: ${{ steps.plan.outputs.base_image }}
           APPLIED: ${{ steps.merge.outputs.applied }}
         run: |
           set -euo pipefail
@@ -149,7 +170,7 @@ jobs:
           cp src/target/release/remux-server ctx/
           cp -r src/target/dx/remux-dashboard/release/web/public ctx/dashboard
           cat > ctx/Dockerfile <<EOF
-          FROM ghcr.io/lostb1t/remux:$V
+          FROM $BASE_IMAGE
           COPY --chmod=755 remux-server /app/remux-server
           RUN rm -rf /app/dashboard
           COPY dashboard /app/dashboard

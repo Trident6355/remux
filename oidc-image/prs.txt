@@ -2,4 +2,4 @@
 # Was schon im Release steckt, überspringt der Workflow von selbst. branch=<Zweig> nimmt statt des PR-Kopfs einen an
 # das Release angepassten Zweig dieses Forks (fällt weg, sobald der PR im Release ist); mehrere mit Komma, ältester
 # zuerst: genommen wird der letzte, dessen upstream-Stand schon im Release steckt.
-649  branch=oidc-image/pr649-043  OpenID-Connect-Anmeldung (an 0.43.0 angepasst: Config-Felder neben Analytics)
+649  branch=oidc-image/pr649-043,oidc-image/pr649-main  OpenID-Connect-Anmeldung (pr649-043: an 0.43.0 angepasst, Config-Felder neben Analytics; pr649-main: an upstream main ab Nightly 20261220 angepasst, lib.rs mkv_lean + oidc)
