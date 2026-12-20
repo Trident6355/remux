@@ -3,4 +3,6 @@
 # Format: <Nightly-Tag> <Digest des offiziellen Nightly-Images genau dieses Stands (Basis-Image, nicht das wandernde :nightly)>
 # Sobald ein Release neuer ist als der Basis-Stand des Tags (Teil vor „-nightly“), baut der Workflow von selbst wieder das
 # Release und übergeht diese Datei; die Zeile dann löschen. Leer oder nur Kommentare: wie bisher nur Releases.
-0.44.0-nightly.20261220.gb25bd48c sha256:7bba70c959740294f59e3251e02bac7fca32be01a7de913f030c9605fe477765
+# Ausgesetzt 2026-12-20 (Damon): Server bleibt beim Release, bis lostb1t/remux PR 1027 gemergt ist; dann neuen
+# Nightly-Tag mit Image-Digest eintragen. Bisheriger Eintrag:
+# 0.44.0-nightly.20261220.gb25bd48c sha256:7bba70c959740294f59e3251e02bac7fca32be01a7de913f030c9605fe477765
